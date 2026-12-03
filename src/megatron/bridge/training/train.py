@@ -81,7 +81,7 @@ from megatron.core.utils import (
 )
 from modelopt.torch.distill.plugins.megatron import get_tensor_shapes_adjust_fn_for_distillation
 
-from megatron.bridge.data.iterator_utils import make_data_iterator_list
+from megatron.bridge.data.iterator_utils import make_data_iterator_list, prefetch_batches
 from megatron.bridge.training import fault_tolerance
 from megatron.bridge.training.callbacks import CallbackContext, CallbackManager, should_fire
 from megatron.bridge.training.checkpointing import (
@@ -1029,6 +1029,10 @@ def train_step(
     nvtx_range_push(suffix="optimizer_step")
     timers("optimizer", log_level=1).start(barrier=optim_config.barrier_with_L1_time)
     update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+    if train_config.prefetch_next_step_batches:
+        # Load the next step's batches on the host while the GPU runs the optimizer step.
+        reads_batch_on_skip = _resolve_reads_batch_on_skip(forward_step_func)
+        prefetch_batches(data_iterator, _num_batches_read_on_skip(cfg, pg_collection, reads_batch_on_skip))
 
     # get max attention logit for logging and run clip_qk()
     # Part of MuonClip Optimizer step

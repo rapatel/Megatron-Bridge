@@ -504,6 +504,13 @@ class TrainingConfig(MTrainTrainingConfig):
     skip_sync_grad_norm_across_mp: bool = False
     """Skips syncing the grad norm across the model parallel group."""
 
+    prefetch_next_step_batches: bool = False
+    """Read the next step's microbatches from the training data iterator right after the
+    optimizer step is launched, so the host loads data while the GPU runs the optimizer
+    instead of at the start of the next step. Holds one step of batches (as many as the step
+    reads from this rank's iterator) in host memory.
+    Ignored for data iterators that checkpoint their own state (``save_state``)."""
+
     # ---------------- Validation config. ----------------
 
     eval_iters: int | None = None

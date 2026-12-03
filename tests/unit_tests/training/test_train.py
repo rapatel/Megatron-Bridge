@@ -25,7 +25,9 @@ import pytest
 import torch
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV1
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.rerun_state_machine import RerunDataIterator
 
+from megatron.bridge.data.iterator_utils import PrefetchIterator
 from megatron.bridge.training.config import DistributedInitConfig, GPTDatasetConfig
 from megatron.bridge.training.state import GlobalState
 from megatron.bridge.training.train import (
@@ -222,6 +224,7 @@ class TestTrainStepAttentionLogitMonitoring:
                     empty_unused_memory_level=0,
                     micro_batch_size=1,
                     skip_sync_grad_norm_across_mp=True,
+                    prefetch_next_step_batches=False,
                 ),
             ),
             timers=Mock(),
@@ -249,6 +252,120 @@ class TestTrainStepAttentionLogitMonitoring:
 
         mock_clip_qk.assert_called_once_with(model, log_max_only=True)
         assert result[-1] == 12.5
+
+
+class TestTrainStepPrefetchNextStepBatches:
+    """Unit tests for reading the next step's batches during the optimizer step."""
+
+    @staticmethod
+    def _run(data_iterator, prefetch, forward_backward_func=None, optimizer=None, forward_step_func=None):
+        global_state = SimpleNamespace(
+            cfg=SimpleNamespace(
+                data_parallel_size=1,
+                model=SimpleNamespace(seq_length=8, qk_clip=False, log_max_attention_logit=False),
+                dataset=SimpleNamespace(dataloader_type="single"),
+                dist=SimpleNamespace(use_decentralized_pg=True),
+                ddp=SimpleNamespace(overlap_param_gather=False),
+                optimizer=SimpleNamespace(
+                    barrier_with_L1_time=False,
+                    log_num_zeros_in_grad=False,
+                    reuse_grad_buf_for_mxfp8_param_ag=False,
+                ),
+                train=SimpleNamespace(
+                    check_optimizer_step_success=False,
+                    empty_unused_memory_level=0,
+                    micro_batch_size=1,
+                    skip_sync_grad_norm_across_mp=True,
+                    prefetch_next_step_batches=prefetch,
+                ),
+            ),
+            timers=Mock(),
+        )
+        if optimizer is None:
+            optimizer = Mock()
+            optimizer.step.return_value = (True, 1.0, 0)
+        optimizer.chained_optimizers = []
+        rerun_state_machine = Mock()
+        rerun_state_machine.should_run_forward_backward.side_effect = [True, False]
+        rerun_state_machine.should_checkpoint_and_exit.return_value = (False, False, 0)
+        pg_collection = SimpleNamespace(mp=Mock(), pp=Mock(), tp=Mock())
+        with (
+            patch("megatron.bridge.training.train.get_model_config", return_value=SimpleNamespace(seq_length=8)),
+            patch("megatron.bridge.training.train.get_rerun_state_machine", return_value=rerun_state_machine),
+        ):
+            train_step(
+                forward_step_func=forward_step_func or Mock(spec=[]),
+                data_iterator=data_iterator,
+                model=[Mock()],
+                optimizer=optimizer,
+                scheduler=Mock(),
+                global_state=global_state,
+                pg_collection=pg_collection,
+                forward_backward_func=forward_backward_func or Mock(return_value=[]),
+                p2p_communicator=SimpleNamespace(is_pp_last_stage=False),
+            )
+        return global_state, pg_collection
+
+    @patch("megatron.bridge.training.train.prefetch_batches")
+    @patch("megatron.bridge.training.train.get_num_microbatches", return_value=2)
+    def test_disabled_by_default(self, _mock_get_num_microbatches, mock_prefetch_batches):
+        """Without the flag the data iterator is not touched after the optimizer step."""
+        self._run(data_iterator=Mock(), prefetch=False)
+
+        mock_prefetch_batches.assert_not_called()
+
+    @patch("megatron.bridge.training.train._num_batches_read_on_skip", return_value=3)
+    @patch("megatron.bridge.training.train.prefetch_batches")
+    @patch("megatron.bridge.training.train.get_num_microbatches", return_value=2)
+    def test_prefetches_what_the_step_reads_after_the_optimizer_step(
+        self, _mock_get_num_microbatches, mock_prefetch_batches, mock_num_batches_read
+    ):
+        """The read-ahead is issued after optimizer.step(), sized by this rank's per-step reads."""
+        calls = Mock()
+        optimizer = Mock()
+        optimizer.step.return_value = (True, 1.0, 0)
+        calls.attach_mock(optimizer.step, "step")
+        calls.attach_mock(mock_prefetch_batches, "prefetch_batches")
+        data_iterator = Mock()
+
+        def reads_batch_on_skip(cfg, pg_collection):
+            return True
+
+        def forward_step(state, data_iterator, model):
+            pass
+
+        forward_step.reads_batch_on_skip = reads_batch_on_skip
+        forward_step_func = functools.partial(forward_step, None)
+        global_state, pg_collection = self._run(
+            data_iterator=data_iterator,
+            prefetch=True,
+            optimizer=optimizer,
+            forward_step_func=forward_step_func,
+        )
+
+        assert [name for name, _, _ in calls.mock_calls] == ["step", "prefetch_batches"]
+        mock_prefetch_batches.assert_called_once_with(data_iterator, 3)
+        mock_num_batches_read.assert_called_once_with(global_state.cfg, pg_collection, reads_batch_on_skip)
+
+    @patch("megatron.bridge.training.train.is_pp_first_stage", return_value=True)
+    @patch("megatron.bridge.training.train.get_num_microbatches", return_value=2)
+    def test_steps_consume_the_same_batches_with_read_ahead(self, _mock_get_num_microbatches, _mock_first_stage):
+        """Consecutive steps see the unprefetched sequence while one step is read ahead."""
+        source = iter(range(10))
+        data_iterator = RerunDataIterator(source)
+        consumed = []
+
+        def forward_backward_func(*, data_iterator, num_microbatches, **kwargs):
+            consumed.extend(next(data_iterator) for _ in range(num_microbatches))
+            return []
+
+        for _ in range(2):
+            self._run(data_iterator=data_iterator, prefetch=True, forward_backward_func=forward_backward_func)
+
+        assert consumed == [0, 1, 2, 3]
+        assert isinstance(data_iterator.iterable, PrefetchIterator)
+        assert data_iterator.iterable.source is source
+        assert next(source) == 6, "exactly one step (two microbatches) is buffered ahead"
 
 
 class TestCudaGraphCleanup:
@@ -2153,6 +2270,7 @@ def test_skipped_batch_mode_iteration_reads_what_train_step_reads_on_a_middle_st
                 empty_unused_memory_level=0,
                 micro_batch_size=1,
                 skip_sync_grad_norm_across_mp=True,
+                prefetch_next_step_batches=False,
             ),
         ),
         timers=Mock(),
@@ -2250,6 +2368,7 @@ def test_train_step_token_weighted_loss(
                 empty_unused_memory_level=0,
                 micro_batch_size=1,
                 skip_sync_grad_norm_across_mp=True,
+                prefetch_next_step_batches=False,
             ),
         ),
         timers=Mock(),
@@ -2349,6 +2468,7 @@ def test_train_step_seeds_global_batch_packing_flops_once_per_dp_group(
                 empty_unused_memory_level=0,
                 micro_batch_size=1,
                 skip_sync_grad_norm_across_mp=True,
+                prefetch_next_step_batches=False,
             ),
         ),
         timers=Mock(),
